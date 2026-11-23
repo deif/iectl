@@ -226,6 +226,30 @@ If a hostname matches old and new identities, use its full fingerprint instead.
 The SSH key unlock is still required to read encrypted metadata. `bsp session`
 no longer exports passwords into shell variables.
 
+To forget a locally saved account credential (default username: `admin`):
+
+```sh
+iectl credentials forget --hostname controller.local --username admin
+iectl credentials forget --fingerprint SHA256:device-key --username admin --yes
+iectl credentials forget --hostname controller.local --all --yes
+```
+
+Both `get` and `forget` require at least one selector: `--hostname` or
+`--fingerprint`. You can supply both; the record must match both fields. This
+lets a fingerprint disambiguate multiple identities saved for the same hostname.
+For ambiguous hostname history, interactive `forget` lists the matching
+fingerprints and asks whether to delete all matches (default: no). In scripts,
+use `--all --yes` to explicitly select all matching identities and skip the
+prompt. `--yes` alone never broadens deletion to ambiguous identities. `--all`
+still respects the selected username and any fingerprint filter.
+
+Deletion requires interactive confirmation or explicit `--yes` and removes both
+the current and pending recovery passwords for
+that account, across all its recorded hostname aliases. It does not change the
+device password, delete the device account, or remove TLS trust. This command is
+offline and never logs into the device. Back up pending credentials before
+forgetting them if a password change may have succeeded remotely.
+
 ## Tests
 
 ```sh

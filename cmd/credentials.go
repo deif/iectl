@@ -105,11 +105,24 @@ func init() {
 	get.Flags().String("hostname", "", "locally recorded hostname or address")
 	get.Flags().String("fingerprint", "", "TLS public-key SHA256 fingerprint")
 	get.MarkFlagsOneRequired("hostname", "fingerprint")
-	get.MarkFlagsMutuallyExclusive("hostname", "fingerprint")
 	get.Flags().String("username", "admin", "account username")
 	get.Flags().Bool("reveal", false, "print the secret password to stdout")
 	get.Flags().Bool("pending", false, "select pending password from an interrupted change")
-	group.AddCommand(list, get)
+	remove := &cobra.Command{
+		Use:   "forget",
+		Args:  cobra.NoArgs,
+		Short: "Delete a locally saved account password and pending recovery password; keep trust",
+		RunE:  runCredentialsForget,
+	}
+
+	remove.Flags().String("hostname", "", "locally recorded hostname or address")
+	remove.Flags().String("fingerprint", "", "TLS public-key SHA256 fingerprint")
+	remove.MarkFlagsOneRequired("hostname", "fingerprint")
+	remove.Flags().String("username", "admin", "account username")
+	remove.Flags().Bool("all", false, "delete all identities matching the selectors and username")
+	remove.Flags().Bool("yes", false, "confirm deletion without prompting, including any pending recovery password")
+
+	group.AddCommand(list, get, remove)
 	rootCmd.AddCommand(group)
 	tg := &cobra.Command{
 		Use:   "trust",
@@ -168,27 +181,10 @@ func runCredentialsGet(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	var matches []credentials.Record
-	for _, r := range records {
-		if r.Username != user {
-			continue
-		}
-
-		match := credentialMatches(r, host, fp)
-		if match {
-			matches = append(matches, r)
-		}
+	r, err := selectCredential(records, host, fp, user)
+	if err != nil {
+		return err
 	}
-
-	if len(matches) == 0 {
-		return credentials.ErrNotFound
-	}
-
-	if len(matches) > 1 {
-		return errors.New("hostname matches multiple device identities; select --fingerprint")
-	}
-
-	r := matches[0]
 	reveal, _ := cmd.Flags().GetBool("reveal")
 	pending, _ := cmd.Flags().GetBool("pending")
 	if !reveal {
@@ -244,12 +240,91 @@ func runTrustList(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+func runCredentialsForget(cmd *cobra.Command, args []string) error {
+	host, _ := cmd.Flags().GetString("hostname")
+	fp, _ := cmd.Flags().GetString("fingerprint")
+	user, _ := cmd.Flags().GetString("username")
+
+	s, err := credentialcli.Open(cmd.Context(), cmd)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	records, err := s.List(cmd.Context())
+	if err != nil {
+		return err
+	}
+
+	matches := matchingCredentials(records, host, fp, user)
+	if len(matches) == 0 {
+		return credentials.ErrNotFound
+	}
+
+	all, _ := cmd.Flags().GetBool("all")
+	yes, _ := cmd.Flags().GetBool("yes")
+	ambiguous := len(matches) > 1 && !all
+	if ambiguous && (yes || !credentialcli.Interactive(cmd)) {
+		return errors.New("hostname matches multiple device identities; select --fingerprint or explicitly use --all")
+	}
+
+	// Ambiguous interactive selection always needs explicit confirmation of scope.
+	if !yes {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Selected %d saved credential identities for %s:\n", len(matches), user)
+		for _, record := range matches {
+			fmt.Fprintf(cmd.ErrOrStderr(), "  %s  %v  pending=%t\n", record.Fingerprint, record.Hostnames, record.Pending != "")
+		}
+
+		question := fmt.Sprintf("Delete all %d selected credentials, including current and pending recovery passwords?\nDevice trust and device accounts will not change.", len(matches))
+		yes, err = credentialcli.Confirm(cmd, question, false)
+		if err != nil {
+			return err
+		}
+		if !yes {
+			return errors.New("credential deletion declined; no changes made")
+		}
+	}
+
+	for i, record := range matches {
+		if err := s.Delete(cmd.Context(), record.Ref); err != nil {
+			return fmt.Errorf("deleted %d of %d credentials; deleting %s: %w", i, len(matches), record.Fingerprint, err)
+		}
+
+		fmt.Fprintf(cmd.OutOrStdout(), "Forgot saved credentials for %s (%s); device trust unchanged.\n", record.Username, record.Fingerprint)
+	}
+
+	return nil
+}
+
+func selectCredential(records []credentials.Record, host, fingerprint, username string) (credentials.Record, error) {
+	matches := matchingCredentials(records, host, fingerprint, username)
+	if len(matches) == 0 {
+		return credentials.Record{}, credentials.ErrNotFound
+	}
+	if len(matches) > 1 {
+		return credentials.Record{}, errors.New("hostname matches multiple device identities; select --fingerprint")
+	}
+
+	return matches[0], nil
+}
+
+func matchingCredentials(records []credentials.Record, host, fingerprint, username string) []credentials.Record {
+	var matches []credentials.Record
+	for _, record := range records {
+		if record.Username == username && credentialMatches(record, host, fingerprint) {
+			matches = append(matches, record)
+		}
+	}
+
+	return matches
+}
+
 func credentialMatches(record credentials.Record, host, fingerprint string) bool {
-	if fingerprint != "" && fingerprint == record.Fingerprint {
-		return true
+	if fingerprint != "" && fingerprint != record.Fingerprint {
+		return false
 	}
 	if host == "" {
-		return false
+		return fingerprint != ""
 	}
 
 	for _, alias := range record.Hostnames {

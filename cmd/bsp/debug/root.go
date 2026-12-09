@@ -79,11 +79,11 @@ func execMethod(method string, cmd *cobra.Command, args []string) error {
 		path = "/bsp" + path
 	}
 
-	urlString := "https://" + target.Hostname + path
-	u, err := url.Parse(urlString)
+	u, err := url.Parse(path)
 	if err != nil {
 		return fmt.Errorf("URL could not be parsed, reason %w", err)
 	}
+	u.Scheme, u.Host = "https", target.Hostname
 
 	req, err := http.NewRequest(method, u.String(), bytes.NewReader([]byte(reqBody)))
 	if err != nil {

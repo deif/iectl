@@ -119,7 +119,11 @@ type authTransport struct {
 }
 
 func (a *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, a.host) {
+	// IPv6 interface names are case-sensitive, unlike DNS names and the
+	// hexadecimal digits of an IP address.
+	reqHost, reqZone, reqScoped := strings.Cut(req.URL.Host, "%")
+	authHost, authZone, authScoped := strings.Cut(a.host, "%")
+	if req.URL.Scheme != "https" || !strings.EqualFold(reqHost, authHost) || reqScoped != authScoped || reqZone != authZone {
 		return nil, errors.New("refusing to send authentication outside target HTTPS origin")
 	}
 	// Clone request to avoid modifying the original one

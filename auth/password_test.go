@@ -10,6 +10,40 @@ import (
 	"testing"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestChangePasswordScopedIPv6(t *testing.T) {
+	const host = "[fe80::1%Ethernet]:8443"
+	c := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != host || r.URL.EscapedPath() != "/auth/user/a%2Fb%25/password" {
+			t.Errorf("unexpected password change URL: %s", r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	if err := ChangePassword(context.Background(), c, host, "a/b%", "old", "new"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScopedIPv6OriginIsolation(t *testing.T) {
+	transport := &authTransport{
+		host: "[fe80::1%Ethernet]",
+		RoundTripper: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			t.Error("sent an authenticated request to a different zone")
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://[fe80::1%25ethernet]/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transport.RoundTrip(req); err == nil {
+		t.Fatal("accepted a different zone")
+	}
+}
+
 func TestRenewalAndOriginIsolation(t *testing.T) {
 	password := "admin"
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -61,7 +62,8 @@ func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []a
 
 	// A credential-free request establishes identity before opening the vault or
 	// sending bootstrap credentials. No redirects, and no credentials in URL.
-	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodGet, "https://"+host+"/auth/whoami", nil)
+	probeURL := url.URL{Scheme: "https", Host: host, Path: "/auth/whoami"}
+	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodGet, probeURL.String(), nil)
 	if err != nil {
 		return endpoint, err
 	}

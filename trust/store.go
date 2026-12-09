@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,19 +25,28 @@ func Fingerprint(spki []byte) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
+func splitAuthority(host string) (name, port string) {
+	if name, port, err := net.SplitHostPort(host); err == nil {
+		return name, port
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return host, "443"
+}
+
 func Normalize(host string) string {
-	h, p, err := net.SplitHostPort(host)
-	if err != nil {
-		h = host
-		p = "443"
+	name, port := splitAuthority(host)
+	if ip, err := netip.ParseAddr(name); err == nil {
+		// Keep the zone (and its case) so pins on separate links stay separate.
+		if ip.Zone() == "" {
+			ip = ip.Unmap()
+		}
+		name = ip.String()
+	} else {
+		name = strings.TrimSuffix(strings.ToLower(name), ".")
 	}
-
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
-		h = ip.String()
-	}
-
-	return net.JoinHostPort(h, p)
+	return net.JoinHostPort(name, port)
 }
 
 type Store struct {

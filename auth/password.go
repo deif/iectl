@@ -43,7 +43,14 @@ func passwordRequest(ctx context.Context, c *http.Client, host, path, method str
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+host+path, bytes.NewReader(b))
+	// path may already contain an escaped username. Parse it separately so
+	// serializing the request escapes the host zone without re-escaping the path.
+	u, err := url.ParseRequestURI(path)
+	if err != nil {
+		return err
+	}
+	u.Scheme, u.Host = "https", host
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(b))
 	if err != nil {
 		return err
 	}

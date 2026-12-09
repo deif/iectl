@@ -200,7 +200,7 @@ func browseTargets() ([]string, error) {
 }
 
 func init() {
-	RootCmd.PersistentFlags().StringSliceP("target", "t", []string{}, "hostname or address of a target; multiple targets via repeating (-t a -t b), commas (-t a,b), spaces (-t \"a b\") or an IPv4 last-octet range (-t 172.29.3.11-13)")
+	RootCmd.PersistentFlags().StringSliceP("target", "t", []string{}, "hostname or address of a target (IPv6 link-local: [fe80::1%interface]); multiple targets via repeating (-t a -t b), commas (-t a,b), spaces (-t \"a b\") or an IPv4 last-octet range (-t 172.29.3.11-13)")
 	RootCmd.PersistentFlags().Bool("target-any", false, "any target, first answer picked - for networks with exactly one controller")
 	RootCmd.PersistentFlags().Bool("target-all", false, "search for targets, operate on all found within timeout")
 	RootCmd.MarkFlagsMutuallyExclusive("target", "target-any", "target-all")

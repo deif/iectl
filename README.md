@@ -74,6 +74,18 @@ For more details, use:
 iectl help [command]
 ```
 
+### IPv6 link-local targets
+
+Put the address and its local interface in brackets, and quote it in the shell:
+
+```sh
+iectl bsp status --target '[fe80::226:77ff:fe0b:f976%enp0s20f0u3]'
+```
+
+Replace `enp0s20f0u3` with the interface connected to the device. Use a
+literal `%` in `--target`, not the URL-escaped `%25`. To use a non-default
+HTTPS port, append it after the closing bracket (for example, `]:8443`).
+
 ## Device trust and saved passwords
 
 Enroll a device by checking its HTTPS public-key fingerprint against a trusted

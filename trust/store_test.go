@@ -3,6 +3,7 @@ package trust
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,31 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestNormalizeScopedIPv6(t *testing.T) {
+	for input, want := range map[string]string{
+		"[FE80:0:0:0::1%Ethernet]": "[fe80::1%Ethernet]:443",
+		"[fe80::1%Ethernet]:443":   "[fe80::1%Ethernet]:443",
+		"[fe80::1%ethernet]:443":   "[fe80::1%ethernet]:443",
+		"[fe80::1%Ethernet]:8443":  "[fe80::1%Ethernet]:8443",
+		"[2001:DB8::1]":            "[2001:db8::1]:443",
+	} {
+		if got := Normalize(input); got != want {
+			t.Errorf("Normalize(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestVerifyOptionsScopedIPv6(t *testing.T) {
+	cert := &x509.Certificate{IPAddresses: []net.IP{net.ParseIP("fe80::1")}}
+	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	for _, host := range []string{"[fe80::1%Ethernet]", "[fe80::1%Ethernet]:8443"} {
+		name := verifyOptions(state, host).DNSName
+		if err := cert.VerifyHostname(name); err != nil {
+			t.Errorf("certificate verification name for %q: %v", host, err)
+		}
+	}
+}
 
 func TestListTrust(t *testing.T) {
 	s := Store{Path: filepath.Join(t.TempDir(), "known_hosts.json")}

@@ -255,7 +255,7 @@ func init() {
 	RootCmd.PersistentFlags().Duration("target-timeout", time.Second, "timeout for --target-all and --target-any")
 
 	RootCmd.PersistentFlags().StringP("username", "u", "admin", "specify username")
-	RootCmd.PersistentFlags().StringP("password", "p", "admin", "specify username")
+	RootCmd.PersistentFlags().StringP("password", "p", "admin", "specify password")
 	RootCmd.PersistentFlags().Bool("insecure", false, "do not verify connection certificates")
 	RootCmd.AddCommand(service.RootCmd)
 	RootCmd.AddCommand(sshkey.RootCmd)

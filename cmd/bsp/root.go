@@ -136,7 +136,7 @@ func targetsFromFlags(cmd *cobra.Command) ([]string, error) {
 	// if targets where directly specified, use them
 	t, _ := cmd.Flags().GetStringSlice("target")
 	if len(t) != 0 {
-		return t, nil
+		return expandTargets(t)
 	}
 
 	timeout, _ := cmd.Flags().GetDuration("target-timeout")
@@ -242,7 +242,7 @@ func browseTargets() ([]string, error) {
 }
 
 func init() {
-	RootCmd.PersistentFlags().StringSliceP("target", "t", []string{}, "specify hostname(s) or address(es) to target(s)")
+	RootCmd.PersistentFlags().StringSliceP("target", "t", []string{}, "hostname or address of a target; multiple targets via repeating (-t a -t b), commas (-t a,b), spaces (-t \"a b\") or an IPv4 last-octet range (-t 172.29.3.11-13)")
 	RootCmd.PersistentFlags().Bool("target-any", false, "any target, first answer picked - for networks with exactly one controller")
 	RootCmd.PersistentFlags().Bool("target-all", false, "search for targets, operate on all found within timeout")
 	RootCmd.MarkFlagsMutuallyExclusive("target", "target-any", "target-all")

@@ -129,6 +129,30 @@ func TestSystemTrustFirst(t *testing.T) {
 		t.Fatal("credential fingerprint unexpectedly changed")
 	}
 
+	// An explicit fingerprint can replace a pin, but system trust and existing
+	// pins must never be fallback paths when the supplied fingerprint differs.
+	expected := Fingerprint(first.RawSubjectPublicKeyInfo)
+	pinned, err := s.ConfigWithFingerprint(host, expected, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinned.VerifyConnection(state(first)); err != nil {
+		t.Fatal("matching fingerprint rejected", err)
+	}
+	if err := pinned.VerifyConnection(state(renewed)); err == nil {
+		t.Fatal("system trust bypassed expected fingerprint")
+	}
+	wrong, err := s.ConfigWithFingerprint(host, Fingerprint(renewed.RawSubjectPublicKeyInfo), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrong.VerifyConnection(state(first)); err == nil {
+		t.Fatal("wrong fingerprint accepted for a previously pinned key")
+	}
+	if got, err := s.Lookup(host); err != nil || got != expected {
+		t.Fatalf("pin = %q, %v; want %q", got, err, expected)
+	}
+
 	if err := os.WriteFile(s.Path, []byte("corrupt JSON"), 0600); err != nil {
 		t.Fatal(err)
 	}

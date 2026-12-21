@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -104,7 +105,7 @@ func testHostnameCredentialFallback(t *testing.T, mode string) {
 	cmd.Flags().String("credential-dir", dir, "")
 	cmd.Flags().String("credential-identity", keyPath, "")
 	cmd.Flags().String("password", "admin", "")
-	cmd.Flags().Bool("tofu", strings.HasPrefix(mode, "tofu") || mode == "ambiguous", "")
+	cmd.Flags().String("tofu", strconv.FormatBool(strings.HasPrefix(mode, "tofu") || mode == "ambiguous"), "")
 	cmd.Flags().Bool("insecure", mode == "insecure", "")
 	cmd.Flags().Bool("interactive", mode != "insecure", "")
 	_, err = connectTarget(cmd, host, "admin", "admin", nil)

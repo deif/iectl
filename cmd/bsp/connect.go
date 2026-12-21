@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/deif/iectl/auth"
@@ -17,55 +18,73 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []auth.Option) (target.Endpoint, error) {
-	endpoint := target.Endpoint{Hostname: host}
+type deviceConnection struct {
+	target.Endpoint
+	credentialDir         string
+	allowHostnameFallback bool
+}
+
+// probeDevice establishes TLS identity before any credentials are loaded or sent.
+func probeDevice(cmd *cobra.Command, host string, options []auth.Option) (deviceConnection, error) {
+	device := deviceConnection{Endpoint: target.Endpoint{Hostname: host}}
 	c, err := auth.Client(options...)
 	if err != nil {
-		return endpoint, err
+		return device, err
 	}
 
 	transport, ok := c.Transport.(*http.Transport)
 	if !ok {
-		return endpoint, errors.New("unexpected HTTP transport")
+		return device, errors.New("unexpected HTTP transport")
 	}
 
 	dir, err := credentialcli.Dir(cmd)
 	if err != nil {
-		return endpoint, err
+		return device, err
 	}
+	var fingerprint string
 
-	tofu, _ := cmd.Flags().GetBool("tofu")
+	tofuValue, _ := cmd.Flags().GetString("tofu")
+	tofu, parseErr := strconv.ParseBool(tofuValue)
 	insecure, _ := cmd.Flags().GetBool("insecure")
-	if insecure {
-		fmt.Fprintln(cmd.ErrOrStderr(), "Warning: --insecure disables device identity verification; saved trust will not be changed.")
-	}
-
-	var confirm func(string, string) (bool, error)
-	if credentialcli.Interactive(cmd) {
-		confirm = func(h, fp string) (bool, error) {
-			old, e := (trust.Store{Path: filepath.Join(dir, "known_hosts.json")}).Lookup(h)
-			if e != nil {
-				return false, e
-			}
-
-			message := fmt.Sprintf("Unknown device: %s\nTLS public-key fingerprint: %s", h, fp)
-			if old != "" && old != fp {
-				message = fmt.Sprintf("Device TLS public key changed: %s\nPreviously trusted: %s\nNew fingerprint: %s", h, old, fp)
-			}
-
-			message += "\nVerify this fingerprint using a trusted source.\nAccepting may reuse saved credentials for this hostname.\nTrust this device?"
-			return credentialcli.Confirm(cmd, message, false)
+	pins := trust.Store{Path: filepath.Join(dir, "known_hosts.json")}
+	if parseErr != nil {
+		transport.TLSClientConfig, err = pins.ConfigWithFingerprint(host, tofuValue, &fingerprint)
+		if err != nil {
+			return device, fmt.Errorf("invalid --tofu value: %w", err)
 		}
-	}
+		tofu = true
+	} else {
+		if insecure {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: --insecure disables device identity verification; saved trust will not be changed.")
+		}
 
-	transport.TLSClientConfig = (trust.Store{Path: filepath.Join(dir, "known_hosts.json")}).Config(host, tofu, insecure, confirm, &endpoint.Fingerprint)
+		var confirm func(string, string) (bool, error)
+		if tofu && credentialcli.Interactive(cmd) {
+			confirm = func(h, fp string) (bool, error) {
+				old, e := pins.Lookup(h)
+				if e != nil {
+					return false, e
+				}
+
+				message := fmt.Sprintf("Unknown device: %s\nTLS public-key fingerprint: %s", h, fp)
+				if old != "" && old != fp {
+					message = fmt.Sprintf("Device TLS public key changed: %s\nPreviously trusted: %s\nNew fingerprint: %s", h, old, fp)
+				}
+
+				message += "\nVerify this fingerprint using a trusted source.\nAccepting may reuse saved credentials for this hostname.\nTrust this device?"
+				return credentialcli.Confirm(cmd, message, false)
+			}
+		}
+
+		transport.TLSClientConfig = pins.Config(host, tofu, insecure, confirm, &fingerprint)
+	}
 
 	// A credential-free request establishes identity before opening the vault or
 	// sending bootstrap credentials. No redirects, and no credentials in URL.
 	probeURL := url.URL{Scheme: "https", Host: host, Path: "/auth/whoami"}
 	req, err := http.NewRequestWithContext(cmd.Context(), http.MethodGet, probeURL.String(), nil)
 	if err != nil {
-		return endpoint, err
+		return device, err
 	}
 
 	probe := &http.Client{
@@ -78,15 +97,27 @@ func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []a
 
 	resp, err := probe.Do(req)
 	if err != nil {
-		return endpoint, err
+		return device, err
 	}
 
 	resp.Body.Close()
-	if endpoint.Fingerprint == "" {
-		return endpoint, errors.New("no TLS identity observed")
+	if fingerprint == "" {
+		return device, errors.New("no TLS identity observed")
 	}
 
-	endpoint.Client = c
+	device.Client = c
+	device.Fingerprint = fingerprint
+	device.credentialDir = dir
+	device.allowHostnameFallback = tofu || insecure
+	return device, nil
+}
+
+func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []auth.Option) (target.Endpoint, error) {
+	device, err := probeDevice(cmd, host, options)
+	endpoint, c := device.Endpoint, device.Client
+	if err != nil {
+		return endpoint, err
+	}
 
 	// Lazy opening preserves commands using explicitly supplied credentials when
 	// no vault/key exists, but an existing vault must not be silently ignored.
@@ -117,7 +148,7 @@ func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []a
 	explicit := cmd.Flags().Changed("password")
 	record := credentials.Record{Ref: ref, Hostnames: []string{host}}
 	if !explicit {
-		exists, err := vaultExists(dir)
+		exists, err := vaultExists(device.credentialDir)
 		if err != nil {
 			return endpoint, err
 		}
@@ -127,7 +158,7 @@ func connectTarget(cmd *cobra.Command, host, user, bootstrap string, options []a
 				return endpoint, err
 			}
 
-			record, err = savedCredential(cmd, store, record, host, user, tofu || insecure)
+			record, err = savedCredential(cmd, store, record, host, user, device.allowHostnameFallback)
 			if err != nil {
 				return endpoint, err
 			}
@@ -276,13 +307,19 @@ func vaultExists(dir string) (bool, error) {
 
 // renewPassword saves recovery state before mutation and promotes it only after login.
 func renewPassword(cmd *cobra.Command, c *http.Client, host, user, pass string, record credentials.Record, open func() (credentials.Store, error)) error {
-	yes, e := credentialcli.Confirm(cmd, "This device requires a new password.\nGenerate and securely save a random password?", true)
-	if e != nil {
-		return e
-	}
+	autoApprove, _ := cmd.Flags().GetBool("yes-generate-password")
+	if !autoApprove {
+		if !credentialcli.Interactive(cmd) {
+			return errors.New("password renewal requires confirmation; rerun interactively or pass --yes-generate-password; device unchanged")
+		}
 
-	if !yes {
-		return errors.New("password renewal declined; no device change made")
+		yes, err := credentialcli.Confirm(cmd, "This device requires a new password.\nGenerate and securely save a random password?", true)
+		if err != nil {
+			return err
+		}
+		if !yes {
+			return errors.New("password renewal declined; no device change made")
+		}
 	}
 
 	store, e := open()
@@ -295,8 +332,6 @@ func renewPassword(cmd *cobra.Command, c *http.Client, host, user, pass string, 
 	// Reload even with an explicit bootstrap password to preserve any prior record.
 	if r, e := store.Get(cmd.Context(), ref); e == nil {
 		record = r
-
-		addAlias(&record, host)
 	} else if !errors.Is(e, credentials.ErrNotFound) {
 		return e
 	}
@@ -309,25 +344,32 @@ func renewPassword(cmd *cobra.Command, c *http.Client, host, user, pass string, 
 		}
 	}
 
-	if e := auth.CheckPassword(cmd.Context(), c, host, user, pending); e != nil {
-		return e
+	return commitPasswordChange(cmd, c, host, user, pass, pending, record, store)
+}
+
+// commitPasswordChange keeps both the current and replacement passwords
+// recoverable until login with the replacement confirms the change.
+func commitPasswordChange(cmd *cobra.Command, c *http.Client, host, user, current, replacement string, record credentials.Record, store credentials.Store) error {
+	if err := auth.CheckPassword(cmd.Context(), c, host, user, replacement); err != nil {
+		return err
 	}
 
-	record.Password = pass
-	record.Pending = pending
+	addAlias(&record, host)
+	record.Password = current
+	record.Pending = replacement
 	if e := store.Put(cmd.Context(), record); e != nil {
 		return fmt.Errorf("saving pending password; device unchanged: %w", e)
 	}
 
-	if e := auth.ChangePassword(cmd.Context(), c, host, user, pass, pending); e != nil {
-		return fmt.Errorf("password change not confirmed; pending password retained (credentials get --fingerprint %s --pending --reveal): %w", ref.Fingerprint, e)
+	if e := auth.ChangePassword(cmd.Context(), c, host, user, current, replacement); e != nil {
+		return fmt.Errorf("password change not confirmed; pending password retained for %s (see iectl credentials get --pending): %w", record.Fingerprint, e)
 	}
 
-	if e := auth.Login(c, host, user, pending); e != nil {
+	if e := auth.Login(c, host, user, replacement); e != nil {
 		return fmt.Errorf("new login not confirmed; pending password retained: %w", e)
 	}
 
-	record.Password = pending
+	record.Password = replacement
 	record.Pending = ""
 	if e := store.Put(cmd.Context(), record); e != nil {
 		return fmt.Errorf("new password works but final save failed; retrieve pending password: %w", e)

@@ -60,7 +60,7 @@ func TestConnectScopedIPv6Target(t *testing.T) {
 	dir := t.TempDir()
 	cmd.Flags().String("credential-dir", dir, "")
 	cmd.Flags().Bool("interactive", true, "")
-	cmd.Flags().Bool("tofu", true, "")
+	cmd.Flags().String("tofu", "true", "")
 
 	// Force an independent dial for each request and route it to the local TLS
 	// server only after checking that net/http preserved the literal zone.
@@ -100,7 +100,28 @@ func TestConnectScopedIPv6Target(t *testing.T) {
 	}
 }
 
-func TestConnectRenewalAndRecovery(t *testing.T) {
+func TestConnectRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interactive bool
+		approve     bool
+		failSave    bool
+		failChange  bool
+		wantErr     string
+	}{
+		{name: "interactive recovery", interactive: true, failChange: true, wantErr: "pending password retained"},
+		{name: "unattended enrollment and renewal", approve: true},
+		{name: "unattended without approval", wantErr: "pass --yes-generate-password"},
+		{name: "unattended save failure", approve: true, failSave: true, wantErr: "saving pending password; device unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConnectRenewal(t, tc.interactive, tc.approve, tc.failSave, tc.failChange, tc.wantErr)
+		})
+	}
+}
+
+func testConnectRenewal(t *testing.T, interactive, approve, failSave, failChange bool, wantErr string) {
+	t.Helper()
 	t.Setenv("SSH_AUTH_SOCK", filepath.Join(t.TempDir(), "absent"))
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	block, _ := cryptossh.MarshalPrivateKey(key, "")
@@ -110,10 +131,12 @@ func TestConnectRenewalAndRecovery(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	var mu sync.Mutex
 	password := "admin"
 	changes := 0
-	failChange := true
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		switch r.URL.Path {
 		case "/auth/whoami":
 			w.Write([]byte(`{"username":"anonymous"}`))
@@ -134,6 +157,12 @@ func TestConnectRenewalAndRecovery(t *testing.T) {
 			w.Header().Set("Authorization", "Bearer mock")
 			w.Write([]byte(`{"username":"admin"}`))
 		case "/auth/password_strength":
+			if failSave {
+				// Block the atomic rename after the vault is already open.
+				if err := os.Mkdir(filepath.Join(dir, "passwords.age"), 0700); err != nil {
+					t.Error(err)
+				}
+			}
 			w.Write([]byte(`{"acceptable":true}`))
 		case "/auth/user/admin/password":
 			var b map[string]string
@@ -159,13 +188,15 @@ func TestConnectRenewalAndRecovery(t *testing.T) {
 	}))
 	defer srv.Close()
 	host := strings.TrimPrefix(srv.URL, "https://")
-	command := func(input string, interactive bool) *cobra.Command {
+	fp := trust.Fingerprint(srv.Certificate().RawSubjectPublicKeyInfo)
+	command := func(input, tofu string, interactive, approve bool) *cobra.Command {
 		cmd := &cobra.Command{}
 		cmd.Flags().String("credential-dir", dir, "")
 		cmd.Flags().String("credential-identity", keyPath, "")
 		cmd.Flags().Bool("interactive", interactive, "")
-		cmd.Flags().Bool("tofu", true, "")
+		cmd.Flags().String("tofu", tofu, "")
 		cmd.Flags().Bool("insecure", false, "")
+		cmd.Flags().Bool("yes-generate-password", approve, "")
 		cmd.Flags().String("password", "admin", "")
 		cmd.SetIn(strings.NewReader(input))
 		cmd.SetErr(&bytes.Buffer{})
@@ -173,32 +204,67 @@ func TestConnectRenewalAndRecovery(t *testing.T) {
 		return cmd
 	}
 
-	// Remote change succeeds, but its response reports an error: retain pending.
-	_, err := connectTarget(command("yes\nyes\n", true), host, "admin", "admin", nil)
-	if err == nil || !strings.Contains(err.Error(), "pending password retained") {
-		t.Fatal("expected interrupted change", err)
+	input, tofu := "", fp
+	if interactive {
+		input, tofu = "yes\nyes\n", "true"
+	}
+	_, err := connectTarget(command(input, tofu, interactive, approve), host, "admin", "admin", nil)
+	if wantErr == "" {
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("expected %q, got %v", wantErr, err)
 	}
 
-	failChange = false
+	pins := trust.Store{Path: filepath.Join(dir, "known_hosts.json")}
+	if got, err := pins.Lookup(host); err != nil || got != fp {
+		t.Fatalf("device pin = %q, %v; want %q", got, err, fp)
+	}
+
+	mu.Lock()
+	changed, current := changes, password
+	mu.Unlock()
+	if !approve && !interactive || failSave {
+		if changed != 0 {
+			t.Fatal("device password changed without approval or a successful vault save")
+		}
+		return
+	}
+	if changed != 1 || current == "" || current == "admin" {
+		t.Fatal("expected exactly one change to a generated password")
+	}
+
 	s, err := credentials.OpenAge(context.Background(), dir, credentials.KeyOptions{Identity: keyPath})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	fp := trust.Fingerprint(srv.Certificate().RawSubjectPublicKeyInfo)
-	rec, err := s.Get(context.Background(), credentials.Ref{Fingerprint: fp, Username: "admin"})
-	if err != nil || rec.Pending != password {
-		t.Fatal("pending not recoverable", err)
+	ref := credentials.Ref{Fingerprint: fp, Username: "admin"}
+	rec, err := s.Get(context.Background(), ref)
+	s.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failChange {
+		if rec.Pending != current {
+			t.Fatal("pending password not recoverable")
+		}
+	} else if rec.Pending != "" || rec.Password != current {
+		t.Fatal("generated password was not finalized in the vault")
 	}
 
-	s.Close()
-	// Next invocation recovers without prompting, using the pending credential.
-	ep, err := connectTarget(command("", false), host, "admin", "admin", nil)
+	// The next invocation logs in with the saved password, recovering pending
+	// state if necessary. Approval must not rotate a working password.
+	ep, err := connectTarget(command("", "false", false, !failChange), host, "admin", "admin", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if ep.Fingerprint != fp || changes != 1 {
+	mu.Lock()
+	changed = changes
+	mu.Unlock()
+	if ep.Fingerprint != fp || changed != 1 {
 		t.Fatal("unexpected identity or repeated password change")
 	}
 
@@ -208,30 +274,42 @@ func TestConnectRenewalAndRecovery(t *testing.T) {
 	}
 
 	defer s.Close()
-	rec, err = s.Get(context.Background(), credentials.Ref{Fingerprint: fp, Username: "admin"})
-	if err != nil || rec.Pending != "" || rec.Password != password {
+	rec, err = s.Get(context.Background(), ref)
+	if err != nil || rec.Pending != "" || rec.Password != current {
 		t.Fatal("recovery not finalized", err)
 	}
 }
 
-func TestDeclinedTrustSendsNoCredentials(t *testing.T) {
-	logins := 0
+func TestUntrustedDeviceReceivesNoCredentials(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/auth/login" {
-			logins++
-		}
+		t.Error("received HTTP request before trust:", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer srv.Close()
-	cmd := &cobra.Command{}
-	cmd.SetContext(context.Background())
-	cmd.SetIn(strings.NewReader("no\n"))
-	cmd.SetErr(&bytes.Buffer{})
-	cmd.Flags().String("credential-dir", t.TempDir(), "")
-	cmd.Flags().Bool("interactive", true, "")
-	cmd.Flags().Bool("tofu", true, "")
-	cmd.Flags().Bool("insecure", false, "")
-	_, err := connectTarget(cmd, strings.TrimPrefix(srv.URL, "https://"), "admin", "admin", nil)
-	if err == nil || logins != 0 {
-		t.Fatal("credentials sent before trust", err)
+	for _, tc := range []struct {
+		name        string
+		tofu        string
+		interactive bool
+		wantErr     string
+	}{
+		{"declined", "true", true, "device trust declined"},
+		{"bare noninteractive", "true", false, "enrollment requires interactive confirmation"},
+		{"fingerprint mismatch", trust.Fingerprint([]byte("other key")), false, "fingerprint mismatch"},
+		{"malformed fingerprint", "SHA256:bad", false, "invalid --tofu value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+			cmd.SetIn(strings.NewReader("no\n"))
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.Flags().String("credential-dir", t.TempDir(), "")
+			cmd.Flags().Bool("interactive", tc.interactive, "")
+			cmd.Flags().String("tofu", tc.tofu, "")
+			cmd.Flags().Bool("yes-generate-password", true, "")
+			_, err := connectTarget(cmd, strings.TrimPrefix(srv.URL, "https://"), "admin", "admin", nil)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }

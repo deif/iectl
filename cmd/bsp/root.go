@@ -32,44 +32,19 @@ var RootCmd = &cobra.Command{
 			return err
 		}
 
+		if cmd == changePasswordCmd {
+			// This command authenticates with the current password itself, without
+			// falling through to automatic renewal or ordinary credential saving.
+			return nil
+		}
+
 		targets, err := targetsFromFlags(cmd)
 		if err != nil {
 			return fmt.Errorf("could not get targets from flags: %w", err)
 		}
-
-		options := make([]auth.Option, 0)
-		insecure, _ := cmd.Flags().GetBool("insecure")
-		if insecure {
-			options = append(options, auth.WithInsecure)
-		}
-
-		sshProxyJumps, _ := cmd.Flags().GetStringSlice("ssh-proxyjump")
-		sshProxyJumpInsecure, _ := cmd.Flags().GetBool("ssh-proxyjump-insecure")
-
-		sshOpts := make([]sshc.Option, 0)
-		if sshProxyJumpInsecure {
-			sshOpts = append(sshOpts, sshc.WithInsecureIgnoreHostkey)
-		}
-
-		sshProxyJumpIdentity, _ := cmd.Flags().GetString("ssh-proxyjump-identity")
-		if sshProxyJumpIdentity != "" {
-			opt, err := sshc.WithIdentityFile(sshProxyJumpIdentity)
-			if err != nil {
-				return fmt.Errorf("unable to create ssh client config for proxyjump identity %s: %w", sshProxyJumpIdentity, err)
-			}
-			sshOpts = append(sshOpts, opt)
-		}
-
-		for _, v := range sshProxyJumps {
-			c, err := sshc.ClientConfig(sshOpts...)
-			if err != nil {
-				return fmt.Errorf("unable to create ssh client config for proxyjump %s: %w", v, err)
-			}
-			opt, err := auth.WithSSHTunnel(v, c)
-			if err != nil {
-				return fmt.Errorf("unable to create ssh tunnel for proxyjump %s: %w", v, err)
-			}
-			options = append(options, opt)
+		options, err := bspConnectionOptions(cmd)
+		if err != nil {
+			return err
 		}
 
 		user, _ := cmd.Flags().GetString("username")
@@ -88,6 +63,45 @@ var RootCmd = &cobra.Command{
 
 		return nil
 	},
+}
+
+func bspConnectionOptions(cmd *cobra.Command) ([]auth.Option, error) {
+	options := make([]auth.Option, 0)
+	insecure, _ := cmd.Flags().GetBool("insecure")
+	if insecure {
+		options = append(options, auth.WithInsecure)
+	}
+
+	sshProxyJumps, _ := cmd.Flags().GetStringSlice("ssh-proxyjump")
+	sshProxyJumpInsecure, _ := cmd.Flags().GetBool("ssh-proxyjump-insecure")
+
+	sshOpts := make([]sshc.Option, 0)
+	if sshProxyJumpInsecure {
+		sshOpts = append(sshOpts, sshc.WithInsecureIgnoreHostkey)
+	}
+
+	sshProxyJumpIdentity, _ := cmd.Flags().GetString("ssh-proxyjump-identity")
+	if sshProxyJumpIdentity != "" {
+		opt, err := sshc.WithIdentityFile(sshProxyJumpIdentity)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create ssh client config for proxyjump identity %s: %w", sshProxyJumpIdentity, err)
+		}
+		sshOpts = append(sshOpts, opt)
+	}
+
+	for _, v := range sshProxyJumps {
+		c, err := sshc.ClientConfig(sshOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create ssh client config for proxyjump %s: %w", v, err)
+		}
+		opt, err := auth.WithSSHTunnel(v, c)
+		if err != nil {
+			return nil, fmt.Errorf("unable to create ssh tunnel for proxyjump %s: %w", v, err)
+		}
+		options = append(options, opt)
+	}
+
+	return options, nil
 }
 
 func targetsFromFlags(cmd *cobra.Command) ([]string, error) {
@@ -214,8 +228,10 @@ func init() {
 
 	RootCmd.PersistentFlags().StringP("username", "u", "admin", "specify username")
 	RootCmd.PersistentFlags().StringP("password", "p", "admin", "explicit bootstrap password (otherwise use saved credentials, then factory default)")
+	RootCmd.PersistentFlags().Bool("yes-generate-password", false, "generate and securely save a new password without prompting when renewal is required")
 	RootCmd.PersistentFlags().Bool("insecure", false, "do not verify connection certificates or saved device pins")
-	RootCmd.PersistentFlags().Bool("tofu", false, "ask to trust unknown TLS public-key fingerprints")
+	RootCmd.PersistentFlags().String("tofu", "false", "ask to trust unknown TLS public keys, or use --tofu=SHA256:<base64> to require and enroll a known fingerprint without prompting")
+	RootCmd.PersistentFlags().Lookup("tofu").NoOptDefVal = "true"
 	RootCmd.MarkFlagsMutuallyExclusive("tofu", "insecure")
 	RootCmd.AddCommand(service.RootCmd)
 	RootCmd.AddCommand(sshkey.RootCmd)

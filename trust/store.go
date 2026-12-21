@@ -25,6 +25,17 @@ func Fingerprint(spki []byte) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
+// validFingerprint reports whether fp is in the canonical format of Fingerprint.
+func validFingerprint(fp string) bool {
+	encoded, ok := strings.CutPrefix(fp, "SHA256:")
+	if !ok || len(encoded) != base64.RawStdEncoding.EncodedLen(sha256.Size) {
+		return false
+	}
+
+	digest, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
+	return err == nil && len(digest) == sha256.Size
+}
+
 func splitAuthority(host string) (name, port string) {
 	if name, port, err := net.SplitHostPort(host); err == nil {
 		return name, port
@@ -167,6 +178,21 @@ func changed(host, old, fp string) error {
 // identity but never records trust. The first observed fingerprint is retained
 // for credential lookup; fallback/insecure connections cannot switch keys.
 func (s Store) Config(host string, tofu, insecure bool, confirm func(string, string) (bool, error), observed *string) *tls.Config {
+	return s.config(host, tofu, insecure, confirm, "", observed)
+}
+
+// ConfigWithFingerprint requires the expected public key on every handshake
+// and enrolls its pin without prompting. A mismatch never changes saved trust.
+func (s Store) ConfigWithFingerprint(host, expected string, observed *string) (*tls.Config, error) {
+	if !validFingerprint(expected) {
+		return nil, errors.New("expected a TLS public-key fingerprint in SHA256:<base64> format")
+	}
+
+	confirm := func(_, presented string) (bool, error) { return presented == expected, nil }
+	return s.config(host, true, false, confirm, expected, observed), nil
+}
+
+func (s Store) config(host string, tofu, insecure bool, confirm func(string, string) (bool, error), expected string, observed *string) *tls.Config {
 	var first string
 	var mu sync.Mutex
 	verify := func(cs tls.ConnectionState) error {
@@ -178,14 +204,19 @@ func (s Store) Config(host string, tofu, insecure bool, confirm func(string, str
 
 		cert := cs.PeerCertificates[0]
 		fp := Fingerprint(cert.RawSubjectPublicKeyInfo)
+		if expected != "" && fp != expected {
+			return fmt.Errorf("TLS public-key fingerprint mismatch for %s\nexpected: %s\npresented: %s", host, expected, fp)
+		}
+
 		// InsecureSkipVerify disables Go's built-in verifier so this callback
-		// can implement the explicit system-trust-first / TOFU fallback policy.
+		// can implement explicit pinning or the system-trust-first TOFU policy.
 		var verifyErr error
-		if !insecure {
+		useSystemRoots := !insecure && expected == ""
+		if useSystemRoots {
 			_, verifyErr = cert.Verify(verifyOptions(cs, host))
 		}
 
-		caValid := !insecure && verifyErr == nil
+		caValid := useSystemRoots && verifyErr == nil
 		if !caValid && first != "" && first != fp {
 			return changed(host, first, fp)
 		}

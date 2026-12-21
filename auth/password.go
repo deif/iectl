@@ -77,7 +77,7 @@ func passwordRequest(ctx context.Context, c *http.Client, host, path, method str
 	}
 
 	if result.Acceptable != nil && !*result.Acceptable {
-		return fmt.Errorf("device rejected generated password strength")
+		return fmt.Errorf("device rejected password strength")
 	}
 
 	return nil

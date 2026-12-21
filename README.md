@@ -56,6 +56,7 @@ iectl [command] [options]
 | `version`                      | Print version info on iectl                  |
 | `bsp install <firmware>`       | Install firmware on device                   |
 | `bsp factory-reset`            | Reset device to factory state                |
+| `bsp changepassword`           | Change an account password on one device     |
 | `bsp hostname <new hostname>`  | Get or set hostname                          |
 | `bsp restart`                  | Reboots device                               |
 | `bsp status`                   | General device status                        |
@@ -107,11 +108,19 @@ asks to enroll an unknown key when `--tofu` is supplied. A matching TOFU pin can
 accept a self-signed or expired certificate. Without a pin or enrollment approval,
 the connection fails.
 
+For unattended enrollment, pass `--tofu=SHA256:<base64>` with the expected
+TLS public-key fingerprint obtained from a trusted source (the same format
+shown by `iectl trust list`). An exact match enrolls or replaces the hostname's
+pin without prompting. A mismatch fails before credentials are sent and leaves
+saved trust unchanged, even if the certificate is otherwise trusted. The supplied
+fingerprint applies to every target in that invocation.
+
 Credential lookup first uses the TLS public-key SHA256 fingerprint and username.
 If no record exists for that fingerprint, `--tofu` or `--insecure` also allows
 lookup by the locally recorded hostname/address (including port) and username.
 For a changed self-signed key, `--tofu` requires accepting the new fingerprint
-before sending saved credentials. `--insecure` explicitly bypasses that approval.
+interactively or supplying it explicitly before sending saved credentials.
+`--insecure` explicitly bypasses that approval.
 Multiple matching hostname records cause an error rather than guessing passwords.
 After successful login, credentials are saved under the new fingerprint; the old
 record remains available for recovery. Without either flag, hostname fallback is
@@ -148,9 +157,46 @@ When a device requires password renewal, iectl offers to generate and save a
 unique random password, then continues the original command. The new password is
 saved as **pending before the device is changed**. If the reply is lost, the next
 invocation checks pending credentials before current credentials, with no
-unbounded automatic retries. If the vault cannot be unlocked/written, iectl does
-not change the device password. Noninteractive commands cannot enroll unknown
-keys or approve password changes; enroll/renew interactively first.
+unbounded automatic retries. If the vault cannot be unlocked or written, iectl
+does not change the device password.
+
+For scripts, pass `--yes-generate-password` to a `bsp` subcommand to approve
+renewal without a prompt:
+
+```sh
+iectl bsp status --target controller.local --interactive=false --yes-generate-password
+# To enroll a known fingerprint in the same run, also pass --tofu="$expected_fingerprint".
+```
+
+This flag only approves required password renewal; it does not rotate a working
+password or approve TLS trust. Use a system-trusted certificate, an existing
+trusted pin, or supply the expected fingerprint as above. The vault key must also
+be usable without prompting, for example through `ssh-agent`. If key selection
+would otherwise require a prompt, set `--credential-identity`.
+
+### Change a device password
+
+`changepassword` operates on one device. `--username` selects the account
+(default `admin`), and `--password` still means the **current** password. Omit
+it to use the saved password or, interactively, to be prompted if none works.
+This command does not try the factory password unless you supply it explicitly.
+
+```sh
+# Prompts for the new password twice without echoing it.
+iectl bsp changepassword --target controller.local --username admin
+
+# Uses the saved current password and reads the replacement from stdin.
+iectl bsp changepassword --target controller.local --interactive=false \
+  --new-password-stdin < /path/to/new-password
+```
+
+You can also supply `--new-password` directly, but prefer the prompt or stdin
+so the replacement doesn't appear in process arguments or shell history. Use
+an already trusted device (or `--tofu="$expected_fingerprint"`) and a vault key
+that can be unlocked without prompting for unattended runs. Even if the current
+password has expired, this command uses the replacement you supply, not a random
+one. The vault must save the replacement as pending before the device password
+is changed; it becomes the saved current password after a successful login.
 
 ### SSH-key-protected age vault
 

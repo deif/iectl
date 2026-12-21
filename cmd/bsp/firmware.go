@@ -18,7 +18,9 @@ var (
 )
 
 func init() {
-	firmwareCmd.Flags().IntVar(&maxConcurrency, "concurrency-limit", 5, "limit number of concurrent tasks")
+	// 10 saturates a 1 Gbit uplink feeding 100 Mbit controllers; more would
+	// only reduce throughput.
+	firmwareCmd.Flags().IntVar(&maxConcurrency, "concurrency-limit", 10, "limit number of concurrent tasks")
 	RootCmd.AddCommand(firmwareCmd)
 }
 

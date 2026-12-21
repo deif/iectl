@@ -74,6 +74,203 @@ For more details, use:
 iectl help [command]
 ```
 
+### IPv6 link-local targets
+
+Put the address and its local interface in brackets, and quote it in the shell:
+
+```sh
+iectl bsp status --target '[fe80::226:77ff:fe0b:f976%enp0s20f0u3]'
+```
+
+Replace `enp0s20f0u3` with the interface connected to the device. Use a
+literal `%` in `--target`, not the URL-escaped `%25`. To use a non-default
+HTTPS port, append it after the closing bracket (for example, `]:8443`).
+
+## Device trust and saved passwords
+
+Enroll a device by checking its HTTPS public-key fingerprint against a trusted
+source, then accepting the prompt:
+
+```sh
+iectl bsp status --target controller.local --tofu
+```
+
+Trust is checked **before sending credentials**, including reconnections and
+token refresh. Each TLS handshake first checks the system CA trust store,
+certificate hostname, validity, and server-authentication usage. If verification
+succeeds, iectl does not consult or update its TOFU database—even if it contains
+an old pin. Customers can install their CA in the system trust store and renew
+server certificates or rotate server keys without TOFU re-enrollment.
+
+If system verification fails, iectl checks an existing TOFU public-key pin, or
+asks to enroll an unknown key when `--tofu` is supplied. A matching TOFU pin can
+accept a self-signed or expired certificate. Without a pin or enrollment approval,
+the connection fails.
+
+Credential lookup first uses the TLS public-key SHA256 fingerprint and username.
+If no record exists for that fingerprint, `--tofu` or `--insecure` also allows
+lookup by the locally recorded hostname/address (including port) and username.
+For a changed self-signed key, `--tofu` requires accepting the new fingerprint
+before sending saved credentials. `--insecure` explicitly bypasses that approval.
+Multiple matching hostname records cause an error rather than guessing passwords.
+After successful login, credentials are saved under the new fingerprint; the old
+record remains available for recovery. Without either flag, hostname fallback is
+not enabled, even when system CA verification succeeds.
+
+Inspect locally trusted endpoints without contacting devices or unlocking the vault:
+
+```sh
+iectl trust list
+iectl trust list --json
+```
+
+Output is sorted by hostname/address and includes the HTTPS port and saved TLS
+public-key fingerprint. An empty trust store produces no text rows or `[]` in JSON.
+
+For certificates that fail system validation, a changed pinned key is rejected
+unless `--tofu` is supplied and the user explicitly accepts the replacement.
+The prompt shows both old and new fingerprints and warns about hostname-based
+credential reuse. You can also remove a hostname pin explicitly:
+
+```sh
+iectl trust forget --hostname controller.local
+iectl bsp status --target controller.local --tofu
+```
+
+Factory resets generate a new device key and reset account passwords. Accepting
+the key with `--tofu` allows hostname-based reuse, but the old password may then
+fail; use an explicit bootstrap `--password admin` for a known factory-reset
+device to bypass saved-password lookup. `--insecure` remains available as an
+explicit verification bypass; it warns and does not overwrite trusted pins.
+`--insecure` and `--tofu` are mutually exclusive.
+
+When a device requires password renewal, iectl offers to generate and save a
+unique random password, then continues the original command. The new password is
+saved as **pending before the device is changed**. If the reply is lost, the next
+invocation checks pending credentials before current credentials, with no
+unbounded automatic retries. If the vault cannot be unlocked/written, iectl does
+not change the device password. Noninteractive commands cannot enroll unknown
+keys or approve password changes; enroll/renew interactively first.
+
+### SSH-key-protected age vault
+
+The initial credential backend uses standard [age](https://age-encryption.org/)
+X25519 encryption. An in-process adapter derives its identity from a verified,
+domain-separated deterministic SSH signature, following the
+[age-plugin-sshagent v1 derivation](https://github.com/eszio/age-plugin-sshagent).
+No external age/plugin binary is needed. The adapter is not part of upstream age
+and has not received an independent security audit. See `credentials/NOTICE` for
+its third-party license.
+
+**Only ordinary Ed25519 SSH keys (`ssh-ed25519`) are currently supported**,
+either loaded into `ssh-agent` or read from a private-key file. RSA, ECDSA, and
+SSH certificates are not supported by the vault adapter.
+
+**FIDO security keys (`ed25519-sk` and `ecdsa-sk`) are not supported, even through
+ssh-agent.** Although Ed25519-SK uses the Ed25519 algorithm, its SSH signatures
+include changing authenticator data. The vault derivation requires identical
+signature bytes for the same challenge on every unlock. Agent support does not
+make FIDO signatures suitable for this derivation; iectl does not claim hardware
+security-key support.
+
+iectl uses eligible keys from `ssh-agent` (`SSH_AUTH_SOCK` on Unix, OpenSSH's agent
+named pipe on Windows), or falls back to `~/.ssh/id_ed25519`. Unsupported agent
+keys are skipped. Multiple eligible agent keys require a selection.
+`--credential-identity` is optional; explicit selection is available on all commands:
+
+```sh
+iectl bsp status -t controller.local --tofu --credential-identity ~/.ssh/id_ed25519
+iectl bsp status -t controller.local --credential-identity SHA256:your-agent-key
+```
+
+A `.pub` path selects an agent key; a private-key path allows agent use for the
+matching key, or direct file use if it is not loaded. Encrypted private-key files
+prompt for their passphrase without echoing. Agent confirmation policies apply;
+iectl never retrieves a private key from the agent.
+
+Agent support is useful when running iectl in a container: expose the agent socket
+and set `SSH_AUTH_SOCK` inside the container instead of mounting the private-key
+file. The agent must contain an ordinary Ed25519 key; an agent containing only
+FIDO security keys cannot unlock the vault. Only expose the socket to trusted
+containers: keeping the SSH private key outside does not prevent a container from
+retaining the derived vault decryption key.
+
+**Agent access is vault access.** In particular, agent forwarding to another
+machine can let that machine derive the vault decryption identity permanently;
+removing the key from the agent afterwards does not revoke a previously derived
+identity. Only forward your agent to trusted hosts. File/agent access protections
+remain essential. Decrypted passwords exist in iectl process memory while used;
+Go cannot guarantee their complete erasure.
+
+State lives in the OS user configuration directory under `iectl` (override with
+`--credential-dir`). Back up **both `passwords.age` and `vault-identity.json`** and
+retain access to the selected SSH private key. The metadata file contains the
+public key, salt, and age recipient, not a private key. Losing either the SSH key
+or identity metadata loses access. Key rotation/recovery-recipient management is
+not yet implemented; keep the old SSH key until passwords have been migrated.
+Unix files are created with private permissions; Windows installations should
+keep the directory under their private user profile with appropriate ACLs.
+
+The `credentials.Store` Go interface separates credential lifecycle from this
+backend so native Windows Credential Manager, Secret Service/GNOME Keyring, and
+other adapters can be added without changing device authentication.
+
+### Retrieve a saved password offline
+
+These top-level commands never log into a device:
+
+```sh
+iectl credentials list
+iectl credentials list --json
+iectl credentials list --reveal
+iectl credentials list --reveal --json
+iectl credentials get --hostname controller.local --username admin
+iectl credentials get --fingerprint SHA256:device-key --username admin --reveal
+iectl credentials get --hostname controller.local --reveal
+```
+
+Without `--reveal`, output is metadata only (including whether a pending password
+exists). `--reveal` writes secrets to stdout: take care with shell logs and
+redirections. On `list`, it includes current passwords and any pending passwords,
+labelled `password` and `pendingPassword` in text and JSON. On `get`, add
+`--pending` to extract a password after an interrupted change.
+If a hostname matches old and new identities, use its full fingerprint instead.
+The SSH key unlock is still required to read encrypted metadata. `bsp session`
+no longer exports passwords into shell variables.
+
+To forget a locally saved account credential (default username: `admin`):
+
+```sh
+iectl credentials forget --hostname controller.local --username admin
+iectl credentials forget --fingerprint SHA256:device-key --username admin --yes
+iectl credentials forget --hostname controller.local --all --yes
+```
+
+Both `get` and `forget` require at least one selector: `--hostname` or
+`--fingerprint`. You can supply both; the record must match both fields. This
+lets a fingerprint disambiguate multiple identities saved for the same hostname.
+For ambiguous hostname history, interactive `forget` lists the matching
+fingerprints and asks whether to delete all matches (default: no). In scripts,
+use `--all --yes` to explicitly select all matching identities and skip the
+prompt. `--yes` alone never broadens deletion to ambiguous identities. `--all`
+still respects the selected username and any fingerprint filter.
+
+Deletion requires interactive confirmation or explicit `--yes` and removes both
+the current and pending recovery passwords for
+that account, across all its recorded hostname aliases. It does not change the
+device password, delete the device account, or remove TLS trust. This command is
+offline and never logs into the device. Back up pending credentials before
+forgetting them if a password change may have succeeded remotely.
+
+## Tests
+
+```sh
+go test -race ./...
+```
+
+The legacy destructive firmware test requires `-tags integration` and its own
+physical device/firmware fixture. It is not part of ordinary test runs.
+
 ## License
 
 This project is licensed under the **MIT License**. See the `LICENSE` file for details.

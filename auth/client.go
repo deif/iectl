@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 )
 
 var ErrInvalidCredentials = errors.New("invalid credentials")
+var ErrPasswordRenewal = errors.New("password must be renewed")
 
 type Option func(*http.Client) error
 
@@ -113,9 +115,17 @@ type authTransport struct {
 	token           atomic.Pointer[string]
 	refreshToken    string
 	refreshTokenErr atomic.Pointer[error]
+	host            string
 }
 
 func (a *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// IPv6 interface names are case-sensitive, unlike DNS names and the
+	// hexadecimal digits of an IP address.
+	reqHost, reqZone, reqScoped := strings.Cut(req.URL.Host, "%")
+	authHost, authZone, authScoped := strings.Cut(a.host, "%")
+	if req.URL.Scheme != "https" || !strings.EqualFold(reqHost, authHost) || reqScoped != authScoped || reqZone != authZone {
+		return nil, errors.New("refusing to send authentication outside target HTTPS origin")
+	}
 	// Clone request to avoid modifying the original one
 	clonedReq := req.Clone(req.Context())
 
@@ -149,6 +159,7 @@ func (a *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (a *authTransport) login(host, user, pass string) error {
+	a.host = host
 	u := url.URL{
 		Scheme: "https",
 		Host:   host,
@@ -182,12 +193,27 @@ func (a *authTransport) login(host, user, pass string) error {
 	}
 	defer resp.Body.Close()
 
+	var result struct {
+		Message              string `json:"message"`
+		PasswordExpiryStatus bool   `json:"passwordExpiryStatus"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil && err != io.EOF {
+		return fmt.Errorf("invalid login response: %w", err)
+	}
 	switch resp.StatusCode {
 	case http.StatusForbidden:
+		if result.Message == "Password must be renewed" {
+			return ErrPasswordRenewal
+		}
+		return ErrInvalidCredentials
+	case http.StatusUnauthorized:
 		return ErrInvalidCredentials
 	case http.StatusOK:
 	default:
-		return fmt.Errorf("unexpected http status code: %d", resp.StatusCode)
+		return fmt.Errorf("unexpected login http status code: %d", resp.StatusCode)
+	}
+	if result.PasswordExpiryStatus {
+		return ErrPasswordRenewal
 	}
 
 	jwt := resp.Header.Get("Authorization")

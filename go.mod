@@ -3,10 +3,14 @@ module github.com/deif/iectl
 go 1.24
 
 require (
+	filippo.io/age v1.2.1
+	github.com/Microsoft/go-winio v0.6.2
+	github.com/btcsuite/btcd/btcutil v1.1.5
 	github.com/charmbracelet/bubbles v0.21.0
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/dustin/go-humanize v1.0.1
+	github.com/gofrs/flock v0.12.1
 	github.com/miekg/dns v1.1.68
 	github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c
 	github.com/spf13/cobra v1.10.2
